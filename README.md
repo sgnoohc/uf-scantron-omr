@@ -104,6 +104,7 @@ python3 pdf_to_sdf.py <input_dir> <output.sdf>
                       [--layout sdf_layout.json]
                       [--sort last_name|uf_id|file|none]
                       [--save-json PATH]
+                      [--annot-dir DIR | --no-annotate]
                       [--ext .pdf] [--dpi 300]
 ```
 
@@ -114,6 +115,8 @@ python3 pdf_to_sdf.py <input_dir> <output.sdf>
 | `--layout` | `./sdf_layout.json` | column layout for the SDF |
 | `--sort` | `last_name` | record ordering |
 | `--save-json` | unset | also dump combined JSON to this path |
+| `--annot-dir` | `<sdf_stem>_annotated/` | where to write one `<scan>.annot.pdf` diagnostic per scan (stripe/column grid lines, green rings on filled bubbles, decoded-field sidebar) |
+| `--no-annotate` | off | skip the diagnostic PDFs |
 | `--ext` | `.pdf` | file extension to scan for |
 | `--dpi` | `300` | rasterization DPI |
 

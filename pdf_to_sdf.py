@@ -12,6 +12,11 @@ multi-page, only one or two pages contain the OMR scantron):
      `sdf_layout.json`.
   5. Write the combined SDF file (CRLF line endings, sorted by
      LAST_NAME by default).
+  6. Write one annotated diagnostic PDF per scan (detected horizontal
+     stripe lines, vertical column lines, green rings on filled bubbles,
+     plus a sidebar with the decoded fields) into an annotation
+     directory, so every SDF row can be spot-checked. Defaults to
+     `<sdf_stem>_annotated/` beside the SDF; `--no-annotate` disables.
 
 No intermediate per-PDF JSON files are written; if you want them, pass
 `--save-json combined.json` to also dump every record.
@@ -21,6 +26,7 @@ Usage:
                           [--layout sdf_layout.json]
                           [--sort last_name|uf_id|file|none]
                           [--save-json PATH]
+                          [--annot-dir DIR | --no-annotate]
                           [--ext .pdf] [--dpi 300]
 """
 from __future__ import annotations
@@ -29,6 +35,10 @@ import json
 import sys
 from pathlib import Path
 
+import fitz
+import numpy as np
+
+from annotate_omr import annotate_full_page, image_to_pdf_page, render_sidebar
 from reader import process_pdf_grid
 from to_sdf import DEFAULT_LAYOUT, load_layout, render_line, sort_records
 
@@ -37,6 +47,21 @@ def find_pdfs(root: Path, ext: str) -> list[Path]:
     if root.is_file():
         return [root]
     return sorted(root.rglob(f"*{ext}"))
+
+
+IMAGE_KEYS = ("_img", "_warped", "_M", "_rotation")
+
+
+def write_annotation(r: dict, out_path: Path) -> None:
+    """Render the diagnostic overlay for one decoded record (using the
+    exact page/warp the reader decoded) and save it as a 1-page PDF."""
+    overlay = annotate_full_page(r["_img"], r["_warped"], {}, r["_M"],
+                                 r["_rotation"])
+    sidebar = render_sidebar(r, overlay.shape[0])
+    doc = fitz.open()
+    image_to_pdf_page(doc, np.hstack([overlay, sidebar]))
+    doc.save(str(out_path))
+    doc.close()
 
 
 def main():
@@ -51,6 +76,12 @@ def main():
                     default="last_name", help="record ordering (default: last_name)")
     ap.add_argument("--save-json", type=Path, default=None,
                     help="optionally also dump a combined JSON file")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--annot-dir", type=Path, default=None,
+                   help="directory for per-scan annotated diagnostic PDFs "
+                        "(default: <sdf_stem>_annotated/ beside the SDF)")
+    g.add_argument("--no-annotate", action="store_true",
+                   help="skip writing annotated diagnostic PDFs")
     ap.add_argument("--ext", default=".pdf",
                     help="file extension (default: .pdf)")
     ap.add_argument("--dpi", type=int, default=300,
@@ -65,14 +96,29 @@ def main():
 
     layout = load_layout(args.layout)
 
+    annot_dir = None
+    if not args.no_annotate:
+        annot_dir = args.annot_dir or (
+            args.out_sdf.parent / f"{args.out_sdf.stem}_annotated")
+        annot_dir.mkdir(parents=True, exist_ok=True)
+
     records: list[dict] = []
     n_ok = n_err = 0
     for pdf in pdfs:
         try:
-            r = process_pdf_grid(str(pdf), dpi=args.dpi)
+            r = process_pdf_grid(str(pdf), dpi=args.dpi,
+                                 keep_images=annot_dir is not None)
         except Exception as e:
             r = {"file": str(pdf), "error": f"{type(e).__name__}: {e}"}
         r["file"] = pdf.name  # store basename only
+        if annot_dir is not None and "_img" in r:
+            try:
+                write_annotation(r, annot_dir / f"{pdf.stem}.annot.pdf")
+            except Exception as e:
+                print(f"  [WARN] {pdf.name}: annotation failed: "
+                      f"{type(e).__name__}: {e}")
+        for k in IMAGE_KEYS:
+            r.pop(k, None)
         records.append(r)
         if r.get("error"):
             n_err += 1
@@ -99,6 +145,8 @@ def main():
     print(f"\nwrote SDF: {args.out_sdf}")
     print(f"  {n_ok} records written, {n_err} skipped, "
            f"{layout['line_width']} cols/line")
+    if annot_dir is not None:
+        print(f"wrote annotated PDFs: {annot_dir}/")
 
 
 if __name__ == "__main__":

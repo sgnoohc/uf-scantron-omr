@@ -448,8 +448,15 @@ def read_omr_grid(warped: np.ndarray) -> dict:
     return out
 
 
-def process_pdf_grid(pdf_path: str, dpi: int = 300) -> dict:
-    """Grid-based pipeline: find OMR page, warp, decode via grid."""
+def process_pdf_grid(pdf_path: str, dpi: int = 300,
+                     keep_images: bool = False) -> dict:
+    """Grid-based pipeline: find OMR page, warp, decode via grid.
+
+    If `keep_images=True`, the result also carries the rendered page and
+    warp under private keys (`_img`, `_warped`, `_M`, `_rotation`) so a
+    caller can draw diagnostics without re-rendering. Callers must pop
+    them before serializing the record.
+    """
     from utils import find_omr_pages
     candidates = find_omr_pages(pdf_path)
     if not candidates:
@@ -457,24 +464,28 @@ def process_pdf_grid(pdf_path: str, dpi: int = 300) -> dict:
     best = None
     for page_idx, score in candidates:
         img = render_page(pdf_path, page_idx, dpi=dpi)
-        warped = warp_omr(img)
+        warped, M, rotation = warp_omr(img, return_matrix=True)
         if warped is None:
             continue
         decoded = read_omr_grid(warped)
+        cand = (page_idx, score, decoded, img, warped, M, rotation)
         if decoded.get("last_name") or decoded.get("uf_id"):
-            best = (page_idx, score, warped, decoded)
+            best = cand
             break
         if best is None:
-            best = (page_idx, score, warped, decoded)
+            best = cand
     if best is None:
         return {"file": pdf_path, "error": "no readable OMR page"}
-    page_idx, score, warped, decoded = best
-    return {
+    page_idx, score, decoded, img, warped, M, rotation = best
+    out = {
         "file": pdf_path,
         "omr_page": page_idx,
         "red_score": round(score, 4),
         **decoded,
     }
+    if keep_images:
+        out.update(_img=img, _warped=warped, _M=M, _rotation=rotation)
+    return out
 
 
 def process_pdf(pdf_path: str, template: dict, dpi: int = 300,
