@@ -2,7 +2,10 @@
 from __future__ import annotations
 import cv2
 import numpy as np
-import fitz
+try:  # PyMuPDF >= 1.24.3; the old "fitz" name is being retired
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover - older PyMuPDF
+    import fitz
 
 CANON_W = 1200
 CANON_H = 1800

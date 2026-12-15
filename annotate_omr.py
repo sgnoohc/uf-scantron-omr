@@ -25,7 +25,10 @@ import sys
 from pathlib import Path
 
 import cv2
-import fitz
+try:  # PyMuPDF >= 1.24.3; the old "fitz" name is being retired
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover - older PyMuPDF
+    import fitz
 import numpy as np
 
 from reader import (
@@ -811,7 +814,7 @@ def main():
             image_to_pdf_page(single, annotated)
             single.save(str(out_path))
             single.close()
-            print(f"  {pdf.name} → {out_path.name}")
+            print(f"  {pdf.name} -> {out_path.name}")
         else:
             image_to_pdf_page(out_doc, annotated)
             print(f"  {pdf.name}")

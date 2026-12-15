@@ -66,7 +66,7 @@ def _ids(pairs):
 
 @pytest.mark.parametrize("pdf,exp", PAIRS, ids=_ids(PAIRS))
 def test_real_scan(pdf, exp):
-    expected = json.loads(exp.read_text())
+    expected = json.loads(exp.read_text(encoding="utf-8"))
     read = process_pdf_grid(str(pdf))
     assert "error" not in read, read.get("error")
     assert _mismatches(read, expected) == []
@@ -94,7 +94,7 @@ TURNS = [(1, 0, 1), (2, 0, 1), (3, 0, 1), (0, 4, 1), (0, -4, 1),
 @pytest.mark.parametrize("quarter,angle,scale", TURNS)
 @pytest.mark.parametrize("pdf,exp", PAIRS, ids=_ids(PAIRS))
 def test_real_scan_turned(pdf, exp, quarter, angle, scale):
-    expected = json.loads(exp.read_text())
+    expected = json.loads(exp.read_text(encoding="utf-8"))
     page = process_pdf_grid(str(pdf)).get("omr_page", 0)
     img = _turn(render_page(str(pdf), page, dpi=300), quarter, angle, scale)
     read = read_page_image(img)

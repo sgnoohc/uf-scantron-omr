@@ -27,6 +27,6 @@ docker:
 # Process the directory in $DIR using the Docker image.
 # Example: make run DIR=/path/to/scans
 run:
-	docker run --rm \
+	docker run --rm --network none \
 	    -v "$(DIR)":/data \
 	    omr-reader /data

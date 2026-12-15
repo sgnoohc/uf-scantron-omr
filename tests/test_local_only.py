@@ -33,7 +33,7 @@ def _source_files() -> list[Path]:
 
 
 def _imports(path: Path):
-    tree = ast.parse(path.read_text(), str(path))
+    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -89,8 +89,10 @@ def test_command_line_runs_with_network_switched_off(tmp_path):
 
     guard = tmp_path / "guard"
     guard.mkdir()
-    (guard / "sitecustomize.py").write_text(BLOCK_NETWORK)
-    env = dict(os.environ, PYTHONPATH=str(guard))
+    (guard / "sitecustomize.py").write_text(BLOCK_NETWORK, encoding="utf-8")
+    # PYTHONIOENCODING=ascii: output must print on any console (Windows
+    # code pages, redirected output), not only on UTF-8 terminals.
+    env = dict(os.environ, PYTHONPATH=str(guard), PYTHONIOENCODING="ascii")
     check = subprocess.run(
         [sys.executable, "-c",
          "import socket, sys; sys.exit(0 if socket._omr_blocked else 1)"],
@@ -106,10 +108,20 @@ def test_command_line_runs_with_network_switched_off(tmp_path):
     assert "NetworkAccessBlocked" not in run.stdout + run.stderr
 
     import json
-    [read] = json.loads((out / "results.json").read_text())
+    [read] = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert synth.compare(read, rec) == []
-    assert (out / "results.sdf").read_text().strip()
+    assert (out / "results.sdf").read_text(encoding="ascii").strip()
     assert (out / "results_annotated" / "student.annot.pdf").exists()
+
+
+@pytest.mark.parametrize("tool", ["pdf_to_sdf.py", "omr.py", "to_sdf.py",
+                                  "annotate_omr.py", "extract_omr.py"])
+def test_command_line_help_prints_on_any_console(tool):
+    run = subprocess.run([sys.executable, str(ROOT / tool), "--help"],
+                         env=dict(os.environ, PYTHONIOENCODING="ascii"),
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "usage:" in run.stdout
 
 
 def _git(*args: str) -> list[str]:

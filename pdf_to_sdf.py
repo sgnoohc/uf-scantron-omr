@@ -1,4 +1,4 @@
-"""End-to-end pipeline: directory of raw scanned PDFs → single SDF.
+"""End-to-end pipeline: directory of raw scanned PDFs -> single SDF.
 
 For each PDF in the input directory (typical DRC bulk scan output —
 multi-page, only one or two pages contain the OMR scantron):
@@ -35,7 +35,10 @@ import json
 import sys
 from pathlib import Path
 
-import fitz
+try:  # PyMuPDF >= 1.24.3; the old "fitz" name is being retired
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover - older PyMuPDF
+    import fitz
 import numpy as np
 
 from annotate_omr import annotate_full_page, image_to_pdf_page, render_sidebar

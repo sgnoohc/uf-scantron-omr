@@ -30,6 +30,18 @@ pip install -r requirements.txt
 python3 pdf_to_sdf.py /path/to/scans/ /path/to/out.sdf
 ```
 
+On **Windows** (PowerShell or Command Prompt; install Python from
+python.org first):
+
+```bat
+git clone https://github.com/sgnoohc/uf-scantron-omr.git
+cd uf-scantron-omr
+py -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python pdf_to_sdf.py C:\path\to\scans C:\path\to\out.sdf
+```
+
 That's it. The SDF is sorted by LAST_NAME, fixed-width 116 cols/line,
 CRLF terminated, ready for flexam.
 
@@ -94,7 +106,7 @@ python3 to_sdf.py /path/to/scans/ /path/to/out.sdf
 | | |
 |---|---|
 | Python | 3.9+ |
-| OS | macOS, Linux, Windows (WSL) |
+| OS | macOS, Linux, Windows (tested on all three for every change) |
 | Disk | ~70 MB for Python deps |
 | System packages | none — PyMuPDF and `opencv-python-headless` ship their own libs |
 
@@ -103,7 +115,8 @@ Install: `pip install -r requirements.txt` (PyMuPDF, opencv-python-headless, num
 Alternatives:
 - `make venv && source .venv/bin/activate` — one-shot venv setup
 - `make install` — user-site `pip install --user`
-- `make docker && make run DIR=/path/to/scans` — fully isolated container
+- `make docker && make run DIR=/path/to/scans` — fully isolated container,
+  run with no network access at all (`--network none`)
 
 ---
 
@@ -302,6 +315,7 @@ omr/
 ├── template.json         # legacy template (only used by --legacy-template)
 ├── fiducial_marker.png   # template image for fiducial template-matching fallback
 ├── tests/                # synthetic-scan test suite (see Testing)
+├── .github/workflows/    # runs the tests on Linux, Windows and macOS
 ├── requirements.txt
 ├── requirements-dev.txt  # + pytest
 ├── pytest.ini
@@ -317,21 +331,29 @@ omr/
 Scans and their reads are student records (FERPA). This tool:
 
 - **never uses the network.** No module imports anything that can open a
-  connection; `tests/test_local_only.py` checks every source file for
-  that, and runs the full command-line pipeline with network access
-  switched off.
+  connection, and nothing calls an online service or AI model.
+  `tests/test_local_only.py` checks every source file for that, and runs
+  the full command-line pipeline with network access switched off.
+  Installing the dependencies (`pip install`) downloads packages; after
+  that, the tool runs with the network unplugged.
 - **keeps scans out of git.** `.gitignore` covers PDFs, SDFs, JSON reads,
   check PDFs, `data/` and `testdata/`, and the tests fail if any scan or
   read is ever tracked or staged.
 
-The test suite uses only synthetic sheets generated on the fly.
+The test suite uses only synthetic sheets generated on the fly, so the
+automatic test runs on GitHub never see real data.
+
+What the tool cannot control: keep scans and outputs out of folders
+synced to the cloud (iCloud Desktop & Documents, OneDrive, Dropbox,
+Google Drive), and don't open them with online or AI tools, including AI
+coding assistants: anything such a tool reads is sent to its servers.
 
 ---
 
 ## Testing
 
 ```bash
-make test            # or: pip install -r requirements-dev.txt && pytest
+make test            # or: pip install -r requirements-dev.txt && python -m pytest
 ```
 
 About 130 tests, ~1 minute. `tests/synth.py` draws a synthetic sheet in
