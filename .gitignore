@@ -27,3 +27,8 @@ venv/
 .vscode/
 .idea/
 *.swp
+
+# Reads and grades (student records) — never commit
+*.sdf
+results*.json
+*_annotated/

@@ -19,7 +19,10 @@ import argparse
 import sys
 from pathlib import Path
 
-import fitz
+try:  # PyMuPDF >= 1.24.3; the old "fitz" name is being retired
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover - older PyMuPDF
+    import fitz
 
 from utils import find_omr_pages
 
@@ -84,9 +87,9 @@ def main():
             print(f"  [SKIP] {pdf.name}: {err}")
             n_err += 1
         else:
-            print(f"  {pdf.name}: pages {kept} → {out_path.name}")
+            print(f"  {pdf.name}: pages {kept} -> {out_path.name}")
             n_ok += 1
-    print(f"\nextracted {n_ok} PDFs, {n_err} skipped → {args.output_dir}")
+    print(f"\nextracted {n_ok} PDFs, {n_err} skipped -> {args.output_dir}")
 
 
 if __name__ == "__main__":

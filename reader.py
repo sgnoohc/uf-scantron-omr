@@ -39,6 +39,23 @@ KIND_THRESHOLDS = {
 # Patch radius in pixels (canonical 1200x1800). Bubble inner radius is ~9.
 PATCH_R = 9
 
+# Grid reader: a decision is listed under "review" when a bubble read as
+# filled scores below REVIEW_FILLED, when any other bubble in the same row
+# or column scores above REVIEW_BLANK (or is visibly darker than this
+# sheet's empty bubbles ever are by chance), or when several are filled.
+# Scores are normalised per sheet (0 = this sheet's empty bubble, 1 = its
+# typical filled one); clean scans give fills >= 0.85 and blanks <= 0.05.
+REVIEW_FILLED = 0.6
+REVIEW_BLANK = 0.2
+# Fewer clearly filled bubbles than this on a whole sheet: the pencil is
+# too light (or it is blank, or filled in pen), so the sheet as a whole
+# is listed for review.
+MIN_CLEAR_MARKS = 5
+# Fills must stand out from the empty bubbles by at least this many times
+# the sheet's noise; below it (blurred, noisy, tiny, low-contrast scans)
+# the sheet as a whole is listed for review. Realistic scans: >= 26.
+MIN_SEPARATION = 15.0
+
 
 def load_template(path: str | Path = TEMPLATE_PATH) -> dict:
     with open(path) as f:
@@ -314,8 +331,8 @@ def annotate(warped: np.ndarray, template: dict, decoded: dict) -> np.ndarray:
 #   i = 37..46     Q31-Q40
 #   (right answers Q41-50/51-60/61-70/71-80 mirror the left rows at
 #    cols 24..28)
-#   i = 35..44     UF_ID (8 cols at k=1..8) and SECTION (4 cols at
-#                   k=9, 11, 12, 13 — non-contiguous on the form)
+#   i = 34..43     UF_ID (8 cols at k=1..8; k=9 is a spare column) and
+#                   SECTION (4 cols at k=11..14, in its own box)
 
 ALPHABET = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 DIGITS = list("0123456789")
@@ -341,7 +358,9 @@ GRID_LAYOUT = {
     # missed the digit-0 row (e.g., an example UFID col = 0 was at
     # i=34, outside the range, leaving an underscore).
     "uf_id":           (list(range(1, 9)),   list(range(34, 44)), DIGITS, "digits"),
-    "section":         ([9, 11, 12, 13],     list(range(34, 44)), DIGITS, "digits"),
+    # SECTION's own box holds 4 columns at k=11..14 (measured on the
+    # printed form). k=9 is the spare 9th column of the UF ID box.
+    "section":         ([11, 12, 13, 14],    list(range(34, 44)), DIGITS, "digits"),
 }
 
 # Column labels per region (only for letter/digit regions where output
@@ -364,79 +383,89 @@ GRID_COL_LABELS = {
 }
 
 
-def _compute_grid_params(warped: np.ndarray
-                         ) -> tuple[float, float, float, float, float] | None:
-    """Compute (c_0, sp, h_slope, col_intercept, col_slope) for the
-    fiducial-anchored uniform-pitch grid. Returns None on failure
-    (missing fiducials or stripes).
+def read_omr_grid(warped: np.ndarray, details: bool = False) -> dict:
+    """Decode all OMR fields from a canonical warp.
 
-    c_0, sp, h_slope: stripe grid (y(i, x) = c_0 + i*sp + h_slope*x)
-    col_intercept, col_slope: column grid (x(k) = col_intercept + col_slope*k)
-    """
-    from annotate_omr import (_detect_top_fiducials, _fit_stripe_grid_params)
-    fiducial_xs = _detect_top_fiducials(warped)
-    if len(fiducial_xs) < 4:
-        return None
-    ks_fid = np.array([2.0, 3.0, 21.0, 23.0])
-    xs_fid = np.array([float(x) for x in fiducial_xs[:4]])
-    A = np.vstack([ks_fid, np.ones(4)]).T
-    col_slope, col_intercept = np.linalg.lstsq(A, xs_fid, rcond=None)[0]
-    gp = _fit_stripe_grid_params(warped)
-    if gp is None:
-        return None
-    c_0, sp, h_slope = gp
-    return (float(c_0), float(sp), float(h_slope),
-             float(col_intercept), float(col_slope))
-
-
-def _intersection_xy(k: int, i: int, c_0: float, sp: float, h_slope: float,
-                      col_intercept: float, col_slope: float
-                      ) -> tuple[float, float]:
-    """Canonical (x, y) where the column-k vertical (perpendicular to
-    horizontals) crosses the row-i horizontal."""
-    x0 = col_intercept + col_slope * k
-    s2_p1 = 1.0 + h_slope * h_slope
-    i_sp_norm = i * sp / s2_p1
-    y_int = c_0 + i_sp_norm + h_slope * x0
-    x_int = x0 - h_slope * i_sp_norm
-    return float(x_int), float(y_int)
-
-
-def read_omr_grid(warped: np.ndarray) -> dict:
-    """Decode all OMR fields using the fiducial-anchored uniform grid.
-    Each bubble is sampled at the EXACT perpendicular intersection of
-    the column line through form-unit k and the stripe line at index
-    i — same positions as the green-ring overlay in annotate_omr.
+    The bubble lattice is fitted by `grid.fit_lattice` (fiducials + timing
+    stripes, refined on the printed bubble outlines) and every bubble is
+    scored by `grid.bubble_scores` on a per-sheet normalised scale.
 
     Returns a flat dict with keys: last_name, first_initial,
     middle_initial, uf_id, section, test_form_code, answers (dict
-    {"1": "A", ...}). Missing fields are None.
+    {"1": "A", ...}) and review (list of the marks a person should check:
+    faint, smudged or double marks, e.g. ["Q12", "uf_id digit 3"]).
+    Missing fields are None. On failure returns {"error": message}. With `details=True` the dict also carries the
+    fitted lattice (`_lattice`) and the decoded cells (`_filled`) for
+    drawing diagnostics; callers must pop them before serialising.
     """
-    params = _compute_grid_params(warped)
-    if params is None:
-        return {"error": "fiducial/stripe detection failed"}
-    c_0, sp, h_slope, col_intercept, col_slope = params
-    green = green_channel(warped)
+    from grid import fit_lattice, bubble_scores
+    lat = fit_lattice(warped)
+    if isinstance(lat, str):
+        return {"error": lat}
+    scores = bubble_scores(warped, lat)
 
     out: dict[str, Any] = {}
+    filled: list[tuple[int, int]] = []
+    levels = scores["_levels"]
+    review: list[str] = []
+    unclear: list[tuple[int, int]] = []
+    if levels["n_clear"] < MIN_CLEAR_MARKS:
+        review.append("sheet: no clear pencil marks")
+    elif levels["separation"] < MIN_SEPARATION:
+        review.append("sheet: scan too poor to read reliably")
+    stray = min(REVIEW_BLANK, levels["visible"])
+
+    def check(label, group_scores, chosen, cells):
+        """Flag a decision a person should look at."""
+        chosen = set(chosen)
+        doubt = (len(chosen) > 1
+                 or any(group_scores[j] < REVIEW_FILLED for j in chosen)
+                 or any(group_scores[j] > stray
+                        for j in range(len(group_scores)) if j not in chosen))
+        if doubt:
+            review.append(label)
+            unclear.extend(cells[j] for j in range(len(group_scores))
+                           if j in chosen or group_scores[j] > stray)
+
     for name, (col_ks, row_is, row_labels, kind) in GRID_LAYOUT.items():
         col_labels = GRID_COL_LABELS[name]
-        scores = np.zeros((len(row_is), len(col_ks)))
-        for r, i in enumerate(row_is):
-            for c, k in enumerate(col_ks):
-                x_int, y_int = _intersection_xy(
-                    k, i, c_0, sp, h_slope, col_intercept, col_slope)
-                scores[r, c] = score_bubble(green, x_int, y_int)
+        sc = np.array([[scores.get((k, i), 0.0) for k in col_ks]
+                       for i in row_is])
 
         if kind == "answers":
-            out[name] = decode_answers(scores, row_labels, col_labels)
+            dec = decode_answers(sc, row_labels, col_labels)
+            out[name] = dec
+            for r, rl in enumerate(row_labels):
+                v = dec[rl]
+                picks = [col_labels.index(c)
+                         for c in ([v] if isinstance(v, str) else (v or []))]
+                filled.extend((col_ks[c], row_is[r]) for c in picks)
+                check(f"Q{rl}", sc[r], picks,
+                      [(k, row_is[r]) for k in col_ks])
         elif kind in ("letters", "digits"):
-            cols = decode_column_winner(scores, row_labels, col_labels,
+            cols = decode_column_winner(sc, row_labels, col_labels,
                                           kind=kind)
             out[name] = ("".join(c if c else "_" for c in cols).rstrip("_")
                           or None)
+            r0 = 0
+            while r0 < len(row_labels) and not row_labels[r0].strip():
+                r0 += 1
+            for c, v in enumerate(cols):
+                picks = [row_labels.index(v) - r0] if v else []
+                if v:
+                    filled.append((col_ks[c], row_is[row_labels.index(v)]))
+                what = ("letter" if kind == "letters" else "digit")
+                label = (name if len(col_ks) == 1
+                         else f"{name} {what} {c + 1}")
+                check(label, sc[r0:, c], picks,
+                      [(col_ks[c], i) for i in row_is[r0:]])
         elif kind == "single_row":
-            out[name] = decode_single_row(scores, row_labels, col_labels)
+            v = decode_single_row(sc, row_labels, col_labels)
+            out[name] = v
+            picks = [col_labels.index(c)
+                     for c in ([v] if isinstance(v, str) else (v or []))]
+            filled.extend((col_ks[c], row_is[0]) for c in picks)
+            check(name, sc[0], picks, [(k, row_is[0]) for k in col_ks])
 
     # Flatten answers
     answers: dict[int, Any] = {}
@@ -445,6 +474,29 @@ def read_omr_grid(warped: np.ndarray) -> dict:
             for q, choice in out.pop(k).items():
                 answers[int(q)] = choice
     out["answers"] = {str(q): answers[q] for q in sorted(answers)}
+    out["review"] = review
+    if details:
+        out["_lattice"] = lat
+        out["_filled"] = filled
+        out["_unclear"] = unclear
+    return out
+
+
+def read_page_image(img: np.ndarray, details: bool = False) -> dict:
+    """Read one page image (BGR, ~300 dpi) that holds the answer sheet.
+
+    White-balances it, finds and straightens the sheet (any rotation) and
+    decodes it. Returns the read_omr_grid dict; with `details=True` it also
+    carries `_img`, `_warped`, `_M` and `_rotation` plus the lattice keys.
+    """
+    from grid import normalize_paper
+    img = normalize_paper(img)
+    warped, M, rotation = warp_omr(img, return_matrix=True, robust=True)
+    if warped is None:
+        return {"error": "answer sheet not found on the page"}
+    out = read_omr_grid(warped, details=details)
+    if details:
+        out.update(_img=img, _warped=warped, _M=M, _rotation=rotation)
     return out
 
 
@@ -453,9 +505,9 @@ def process_pdf_grid(pdf_path: str, dpi: int = 300,
     """Grid-based pipeline: find OMR page, warp, decode via grid.
 
     If `keep_images=True`, the result also carries the rendered page and
-    warp under private keys (`_img`, `_warped`, `_M`, `_rotation`) so a
-    caller can draw diagnostics without re-rendering. Callers must pop
-    them before serializing the record.
+    warp under private keys (`_img`, `_warped`, `_M`, `_rotation`,
+    `_lattice`, `_filled`, `_unclear`) so a caller can draw diagnostics
+    without re-rendering. Callers must pop them before serializing.
     """
     from utils import find_omr_pages
     candidates = find_omr_pages(pdf_path)
@@ -463,20 +515,27 @@ def process_pdf_grid(pdf_path: str, dpi: int = 300,
         return {"file": pdf_path, "error": "no OMR page detected"}
     best = None
     for page_idx, score in candidates:
-        img = render_page(pdf_path, page_idx, dpi=dpi)
-        warped, M, rotation = warp_omr(img, return_matrix=True)
-        if warped is None:
+        decoded = read_page_image(render_page(pdf_path, page_idx, dpi=dpi),
+                                  details=True)
+        if "_warped" not in decoded:
             continue
-        decoded = read_omr_grid(warped)
+        img = decoded.pop("_img")
+        warped = decoded.pop("_warped")
+        M = decoded.pop("_M")
+        rotation = decoded.pop("_rotation")
         cand = (page_idx, score, decoded, img, warped, M, rotation)
-        if decoded.get("last_name") or decoded.get("uf_id"):
+        if "error" not in decoded and (decoded.get("last_name")
+                                       or decoded.get("uf_id")):
             best = cand
             break
-        if best is None:
+        if best is None or ("error" in best[2] and "error" not in decoded):
             best = cand
     if best is None:
         return {"file": pdf_path, "error": "no readable OMR page"}
     page_idx, score, decoded, img, warped, M, rotation = best
+    lattice = decoded.pop("_lattice", None)
+    filled = decoded.pop("_filled", [])
+    unclear = decoded.pop("_unclear", [])
     out = {
         "file": pdf_path,
         "omr_page": page_idx,
@@ -484,7 +543,8 @@ def process_pdf_grid(pdf_path: str, dpi: int = 300,
         **decoded,
     }
     if keep_images:
-        out.update(_img=img, _warped=warped, _M=M, _rotation=rotation)
+        out.update(_img=img, _warped=warped, _M=M, _rotation=rotation,
+                   _lattice=lattice, _filled=filled, _unclear=unclear)
     return out
 
 

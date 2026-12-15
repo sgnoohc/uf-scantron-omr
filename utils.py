@@ -2,7 +2,10 @@
 from __future__ import annotations
 import cv2
 import numpy as np
-import fitz
+try:  # PyMuPDF >= 1.24.3; the old "fitz" name is being retired
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover - older PyMuPDF
+    import fitz
 
 CANON_W = 1200
 CANON_H = 1800
@@ -34,14 +37,22 @@ def red_score(img: np.ndarray) -> float:
 def find_omr_pages(pdf_path: str, threshold: float = 0.02, dpi: int = 100):
     """Return [(page_idx, score), ...] for pages whose red density exceeds threshold,
     sorted by score descending."""
+    from grid import normalize_paper
     doc = fitz.open(pdf_path)
     n = doc.page_count
     doc.close()
     out = []
+    scores = []
     for i in range(n):
-        img = render_page(pdf_path, i, dpi=dpi)
+        img = normalize_paper(render_page(pdf_path, i, dpi=dpi))
         s = red_score(img)
+        scores.append((i, s))
         if s > threshold:
+            out.append((i, s))
+    if not out and scores:
+        # Faded or small print: still try the reddest page.
+        i, s = max(scores, key=lambda t: t[1])
+        if s > threshold / 4:
             out.append((i, s))
     out.sort(key=lambda x: -x[1])
     return out
@@ -63,7 +74,8 @@ def _detect_circles_full(img: np.ndarray, dpi: int = 300) -> np.ndarray:
     return circles[0, :, :2].astype(np.float32)
 
 
-def find_form_quad(img: np.ndarray) -> np.ndarray | None:
+def find_form_quad(img: np.ndarray, symmetric: bool = False
+                   ) -> np.ndarray | None:
     """Find the OMR card boundary (4 corners).
 
     Two-tier strategy:
@@ -75,10 +87,16 @@ def find_form_quad(img: np.ndarray) -> np.ndarray | None:
          scan-noise-resistant. Used when the red-mask approach fails or
          returns a non-portrait blob (e.g., scan with paper bleed on the
          right inflating the form's bounding box).
+
+    With `symmetric=True` the quad is padded in proportion to its own size
+    and equally on both sides, so the timing stripes stay inside it at any
+    scan resolution and whichever way up the sheet was scanned (the legacy
+    padding is in fixed pixels, on the image's left only).
     """
+    expand = _pad_quad_symmetric if symmetric else _expand_quad_for_stripes
     red_quad = _find_form_quad_red(img)
     if red_quad is not None and _is_portrait(red_quad):
-        return _expand_quad_for_stripes(red_quad)
+        return expand(red_quad)
     pts = _detect_circles_full(img)
     if len(pts) < 200:
         return red_quad
@@ -88,10 +106,37 @@ def find_form_quad(img: np.ndarray) -> np.ndarray | None:
     pad_w, pad_h = 50.0, 90.0
     rect = ((cx, cy), (w + 2 * pad_w, h + 2 * pad_h), angle)
     quad = cv2.boxPoints(rect).astype(np.float32)
-    # Same asymmetric expansion as the red-mask path so the left-margin
-    # timing stripes (printed OUTSIDE the bubble convex hull) end up
-    # inside the warp canvas.
-    return _expand_quad_for_stripes(quad)
+    # Same expansion as the red-mask path so the left-margin timing
+    # stripes (printed OUTSIDE the bubble convex hull) end up inside the
+    # warp canvas.
+    return expand(quad)
+
+
+def _pad_quad_symmetric(quad: np.ndarray, across: float = 0.08,
+                        along: float = 0.05) -> np.ndarray:
+    """Pad a form quad on all four sides, in proportion to its width.
+
+    `across` pads both ends of the short (width) axis — the timing stripes
+    sit just outside the red print on one of them; `along` pads both ends
+    of the long axis so the fiducial squares above the red header bar stay
+    inside. Symmetric, so it does not matter which way up the sheet is.
+    """
+    quad = order_quad(quad)
+    tl, tr, br, bl = quad
+    top_vec, side_vec = tr - tl, bl - tl
+    top_len = float(np.linalg.norm(top_vec))
+    side_len = float(np.linalg.norm(side_vec))
+    if top_len < 1 or side_len < 1:
+        return quad
+    u_h, u_v = top_vec / top_len, side_vec / side_len
+    width = min(top_len, side_len)
+    if top_len <= side_len:
+        dh, dv = across * width, along * width
+    else:
+        dh, dv = along * width, across * width
+    return np.array([tl - dh * u_h - dv * u_v, tr + dh * u_h - dv * u_v,
+                     br + dh * u_h + dv * u_v, bl - dh * u_h + dv * u_v],
+                    dtype=np.float32)
 
 
 def _expand_quad_for_stripes(quad: np.ndarray, left_pad_px: float = 110,
@@ -142,6 +187,11 @@ def _find_form_quad_red(img: np.ndarray) -> np.ndarray | None:
     eroded = cv2.erode(mask, erode_k, iterations=1)
     close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 35))
     closed = cv2.morphologyEx(eroded, cv2.MORPH_CLOSE, close_k, iterations=3)
+    # Strip thin appendages — e.g. a coloured scanner streak running across
+    # the page — that would otherwise join the form blob and stretch its
+    # bounding box. The closed form itself is far thicker than this.
+    open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, open_k)
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL,
                                     cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -192,7 +242,11 @@ def warp_to_canonical(img: np.ndarray, quad: np.ndarray,
         quad = np.array([quad[1], quad[2], quad[3], quad[0]], dtype=np.float32)
     dst = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
     M = cv2.getPerspectiveTransform(quad, dst)
-    warped = cv2.warpPerspective(img, M, (w, h))
+    # Fill anything outside the scan with white: a black fill would look
+    # like timing stripes or pencil when the sheet touches the page edge.
+    warped = cv2.warpPerspective(img, M, (w, h),
+                                 borderMode=cv2.BORDER_CONSTANT,
+                                 borderValue=(255, 255, 255))
     if return_matrix:
         return warped, M, quad
     return warped
@@ -229,8 +283,14 @@ def _stripe_candidates_centroid(img: np.ndarray, threshold: int = 130,
     A row counts as "dark" if a majority of its pixels (within the
     selected strip column) are below `threshold`. This is more robust
     than averaging when the strip is wider than the stripe itself.
+
+    Uses the RED channel rather than luminance: black timing stripes are
+    dark in every channel, but the form's red ink stays bright in red.
+    On scans with saturated red ink, luminance pushes bubble outlines
+    below the threshold and the transition search locks onto a bubble
+    column instead of the stripe column.
     """
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    gray = img[:, :, 2] if img.ndim == 3 else img
     H, W = gray.shape
     search_w = min(W // 4, 800)
     # Strict bin threshold (100, NOT 150) so the densest-transition
@@ -273,6 +333,42 @@ def _stripe_candidates_centroid(img: np.ndarray, threshold: int = 130,
     return centers
 
 
+def _find_peaks(signal: np.ndarray, distance: int = 1,
+                prominence: float = 0.0) -> np.ndarray:
+    """Peak indices of a 1-D signal, like scipy.signal.find_peaks with
+    `distance` and `prominence`, without needing scipy."""
+    try:
+        from scipy.signal import find_peaks
+        return find_peaks(signal, distance=distance,
+                          prominence=prominence)[0]
+    except ImportError:
+        pass
+    x = np.asarray(signal, dtype=np.float64)
+    n = len(x)
+    if n < 3:
+        return np.zeros(0, dtype=int)
+    cand = np.where((x[1:-1] > x[:-2]) & (x[1:-1] >= x[2:]))[0] + 1
+    keep = []
+    for p in cand:
+        # Prominence: height above the higher of the two minima reached
+        # before meeting a taller peak on either side.
+        left = x[:p][::-1]
+        hi = np.where(left > x[p])[0]
+        lmin = left[:hi[0]].min() if len(hi) else left.min()
+        right = x[p + 1:]
+        hi = np.where(right > x[p])[0]
+        rmin = right[:hi[0]].min() if len(hi) else right.min()
+        if x[p] - max(lmin, rmin) >= prominence:
+            keep.append(p)
+    # Enforce minimum distance, tallest peaks first.
+    keep = sorted(keep, key=lambda p: -x[p])
+    chosen: list[int] = []
+    for p in keep:
+        if all(abs(p - q) >= distance for q in chosen):
+            chosen.append(p)
+    return np.array(sorted(chosen), dtype=int)
+
+
 def _stripe_candidates(img: np.ndarray, threshold: int = 100,
                          half_w: int = 10, distance: int = 25,
                          prominence: int = 20) -> list[int]:
@@ -285,10 +381,6 @@ def _stripe_candidates(img: np.ndarray, threshold: int = 100,
     3. Run scipy.signal.find_peaks on the inverted row-mean signal with a
        minimum spacing constraint to suppress sub-stripe noise.
     """
-    try:
-        from scipy.signal import find_peaks
-    except ImportError:
-        return []
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     H, W = gray.shape
     search_w = min(W // 4, 800)
@@ -302,8 +394,8 @@ def _stripe_candidates(img: np.ndarray, threshold: int = 100,
     strip = gray[:, x_start:x_end + 1]
     row_mean = strip.mean(axis=1)
     inverted = 255.0 - row_mean
-    peaks, _ = find_peaks(inverted, distance=distance, prominence=prominence)
-    return peaks.tolist()
+    peaks = _find_peaks(inverted, distance=distance, prominence=prominence)
+    return [int(p) for p in peaks]
 
 
 def detect_timing_marks(img: np.ndarray, form_top_y: float | None = None) -> list[int]:
@@ -587,16 +679,12 @@ def _detect_raw_stripe_endpoints(gray: np.ndarray, fid_x: float
     """Find the FIRST and LAST timing-stripe Y in raw scan coords, plus
     the X column they're at. Stripes are printed in a column ~150 px to
     the left of the first fiducial (in 300 DPI scans)."""
-    try:
-        from scipy.signal import find_peaks
-    except ImportError:
-        return None
     x_center = max(70, int(fid_x) - 150)
     x0 = max(0, x_center - 20)
     x1 = min(gray.shape[1], x_center + 20)
     strip = gray[:, x0:x1]
     inverted = 255.0 - strip.mean(axis=1)
-    peaks, _ = find_peaks(inverted, distance=30, prominence=20)
+    peaks = _find_peaks(inverted, distance=30, prominence=20)
     if len(peaks) < 5:
         return None
     return int(peaks[0]), int(peaks[-1]), (x0 + x1) // 2
@@ -643,7 +731,8 @@ def warp_omr_homography(img: np.ndarray):
     return warped, M_3x3, None
 
 
-def warp_omr(img: np.ndarray, return_matrix: bool = False):
+def warp_omr(img: np.ndarray, return_matrix: bool = False,
+             robust: bool = False):
     """Warp scan to a canonical 1200x1800 image with the form upright.
 
     Primary path: 6-point homography (`warp_omr_homography`) anchored on
@@ -659,6 +748,12 @@ def warp_omr(img: np.ndarray, return_matrix: bool = False):
     (canonical → raw, useful for inverse-mapping annotations onto the
     original page) and the final cardinal rotation applied (None for the
     homography path which doesn't need rotation).
+
+    `robust=True` (used by the grid reader) pads the form quad
+    symmetrically in proportion to its size and decides which way up the
+    sheet is from the fiducial squares and timing stripes, so 90/180/270
+    degree scans and any scan resolution work. The default keeps the legacy
+    canonical layout that `template.json` was calibrated against.
     """
     # Note: a deterministic alternative is available as
     # `warp_omr_homography` (5-point affine fit anchored on the 4
@@ -667,10 +762,21 @@ def warp_omr(img: np.ndarray, return_matrix: bool = False):
     # re-tuned to that layout. For now, the legacy quad-based warp +
     # 4-rotation pick is used because the existing template is
     # calibrated against it.
-    quad = find_form_quad(img)
+    quad = find_form_quad(img, symmetric=robust)
     if quad is None:
         return (None, None, None) if return_matrix else None
     base, M_base, ordered_quad = warp_to_canonical(img, quad, return_matrix=True)
+
+    if robust:
+        from grid import orientation_score
+        flipped = cv2.rotate(base, cv2.ROTATE_180)
+        if orientation_score(flipped) > orientation_score(base):
+            best_img, best_rot = flipped, cv2.ROTATE_180
+        else:
+            best_img, best_rot = base, None
+        if return_matrix:
+            return best_img, M_base, best_rot
+        return best_img
 
     candidates = [
         (base, None, "0"),

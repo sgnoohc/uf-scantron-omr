@@ -84,7 +84,7 @@ def collect_records(json_dir: Path) -> list[dict]:
     paths = sorted(json_dir.rglob("*.omr.json"))
     out = []
     for p in paths:
-        data = json.loads(p.read_text())
+        data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, list):
             out.extend(data)
         else:
@@ -127,7 +127,7 @@ def main():
     with open(args.out_sdf, "wb") as f:
         f.write(layout["line_ending"].join(lines).encode("ascii", "replace"))
         f.write(layout["line_ending"].encode("ascii"))
-    print(f"wrote {args.out_sdf} — {len(lines)} records, "
+    print(f"wrote {args.out_sdf} - {len(lines)} records, "
           f"{layout['line_width']} cols/line")
 
 

@@ -1,0 +1,29 @@
+# Runs the synthetic-scan test suite on Linux, Windows and macOS.
+# Only the code in this repo and synthetic sheets made by tests/synth.py
+# are used: no real scan or student data is ever involved (real-scan
+# tests are skipped because testdata/ is never committed).
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.x"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q

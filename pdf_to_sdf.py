@@ -1,4 +1,4 @@
-"""End-to-end pipeline: directory of raw scanned PDFs → single SDF.
+"""End-to-end pipeline: directory of raw scanned PDFs -> single SDF.
 
 For each PDF in the input directory (typical DRC bulk scan output —
 multi-page, only one or two pages contain the OMR scantron):
@@ -35,7 +35,10 @@ import json
 import sys
 from pathlib import Path
 
-import fitz
+try:  # PyMuPDF >= 1.24.3; the old "fitz" name is being retired
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover - older PyMuPDF
+    import fitz
 import numpy as np
 
 from annotate_omr import annotate_full_page, image_to_pdf_page, render_sidebar
@@ -49,14 +52,16 @@ def find_pdfs(root: Path, ext: str) -> list[Path]:
     return sorted(root.rglob(f"*{ext}"))
 
 
-IMAGE_KEYS = ("_img", "_warped", "_M", "_rotation")
+IMAGE_KEYS = ("_img", "_warped", "_M", "_rotation", "_lattice", "_filled",
+              "_unclear")
 
 
 def write_annotation(r: dict, out_path: Path) -> None:
     """Render the diagnostic overlay for one decoded record (using the
     exact page/warp the reader decoded) and save it as a 1-page PDF."""
     overlay = annotate_full_page(r["_img"], r["_warped"], {}, r["_M"],
-                                 r["_rotation"])
+                                 r["_rotation"], r.get("_lattice"),
+                                 r.get("_filled"), r.get("_unclear"))
     sidebar = render_sidebar(r, overlay.shape[0])
     doc = fitz.open()
     image_to_pdf_page(doc, np.hstack([overlay, sidebar]))
@@ -103,7 +108,7 @@ def main():
         annot_dir.mkdir(parents=True, exist_ok=True)
 
     records: list[dict] = []
-    n_ok = n_err = 0
+    n_ok = n_err = n_review = 0
     for pdf in pdfs:
         try:
             r = process_pdf_grid(str(pdf), dpi=args.dpi,
@@ -127,6 +132,9 @@ def main():
             n_ok += 1
             print(f"  {pdf.name}: name={r.get('last_name')}, "
                    f"id={r.get('uf_id')}")
+            if r.get("review"):
+                n_review += 1
+                print(f"      CHECK: {', '.join(r['review'])}")
 
     if args.save_json:
         args.save_json.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +153,9 @@ def main():
     print(f"\nwrote SDF: {args.out_sdf}")
     print(f"  {n_ok} records written, {n_err} skipped, "
            f"{layout['line_width']} cols/line")
+    if n_review:
+        print(f"  {n_review} sheet(s) have unclear marks to check (listed "
+              "above as CHECK, circled in orange in the annotated PDFs)")
     if annot_dir is not None:
         print(f"wrote annotated PDFs: {annot_dir}/")
 
