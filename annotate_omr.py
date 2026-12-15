@@ -29,15 +29,10 @@ import fitz
 import numpy as np
 
 from reader import (
-    load_template, read_omr, refit_template,
-    score_bubble, green_channel, FILL_THRESH,
-    read_omr_grid, GRID_LAYOUT,
+    load_template, score_bubble, green_channel, FILL_THRESH, read_omr_grid,
 )
 from utils import (
-    warp_omr, render_page, find_form_quad, find_omr_pages,
-    detect_timing_marks, map_stripes_to_canonical, EXPECTED_STRIPES,
-    order_quad, _stripe_candidates, _stripe_candidates_centroid,
-    canonical_to_original, CANON_W, CANON_H, red_mask,
+    _stripe_candidates_centroid, canonical_to_original, red_mask,
 )
 
 # Visual tuning
@@ -307,109 +302,6 @@ def _fit_stripe_grid_params(
     A = np.column_stack([np.ones(len(active)), active[:, 0], active[:, 1]])
     coeffs, _, _, _ = np.linalg.lstsq(A, active[:, 2], rcond=None)
     return float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
-
-
-def _fit_stripe_grid_iterative(
-    warped: np.ndarray, expected_stripes: int = 47,
-    max_iter: int = 5, outlier_z: float = 2.5,
-) -> list[tuple[tuple[float, float], tuple[float, float]]]:
-    """Fit a uniform-spacing tilted grid to detected stripes + 4
-    top-fiducial anchors via iteratively reweighted least squares.
-
-    Model:
-        y(i, x) = c_0 + i * sp + slope * x
-    where i ∈ {0..N-1} is the stripe index and x is canonical X.
-    Three free parameters (c_0, sp, slope) capture the form's vertical
-    starting offset, stripe spacing, and any horizontal tilt.
-
-    Constraints:
-      - 47 stripes at the timing-mark column (x ≈ 60), one per index i.
-      - 4 fiducial centers at i = 0 (the topmost row), at their
-        respective canonical x's. These pin the slope/tilt across the
-        page — without them the slope would be ill-determined since
-        all stripe constraints share the same X.
-
-    Iteration: at each step, fit by least squares, compute residuals,
-    drop the worst outlier (>= outlier_z standard deviations), refit.
-    Stops when no outliers remain or after `max_iter` iterations.
-
-    Returns a list of (x_left, y_left), (x_right, y_right) endpoint
-    pairs in CANONICAL coordinates — one tilted line per stripe. The
-    caller inverse-warps these to original-image coords for drawing.
-    """
-    stripe_centroids = _stripe_candidates_centroid(warped, threshold=100)
-    fid_anchors = _detect_top_fiducial_anchors(warped) or []
-
-    if len(stripe_centroids) < 5:
-        return []
-
-    # Build initial constraint set: each entry = (i, x, y_observed, weight).
-    stripe_x = 60.0
-    constraints: list[list[float]] = []
-    # Stripes are indexed by their position in the detected list;
-    # assume detected[0] is index 0 (topmost stripe).
-    for i, y in enumerate(stripe_centroids):
-        constraints.append([float(i), stripe_x, float(y), 1.0])
-    # Fiducials all sit on stripe index 0 (the topmost form row).
-    for (xf, yf) in fid_anchors:
-        constraints.append([0.0, float(xf), float(yf), 1.0])
-
-    arr = np.array(constraints, dtype=np.float64)
-
-    # Iteratively least-squares fit, dropping high-residual points.
-    for _ in range(max_iter):
-        active = arr[arr[:, 3] > 0]
-        if len(active) < 4:
-            break
-        # Least squares solve: y = c_0 + sp * i + slope * x
-        # Design matrix columns: [1, i, x]
-        A = np.column_stack([np.ones(len(active)), active[:, 0], active[:, 1]])
-        b = active[:, 2]
-        coeffs, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
-        c_0, sp, slope = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
-        # Residuals on ALL points (active + already-dropped).
-        pred = c_0 + arr[:, 0] * sp + arr[:, 1] * slope
-        resid = arr[:, 2] - pred
-        # Drop the single worst outlier among ACTIVE points.
-        active_mask = arr[:, 3] > 0
-        active_resid = np.abs(resid[active_mask])
-        if len(active_resid) == 0:
-            break
-        std = float(active_resid.std())
-        if std < 1e-3:
-            break
-        worst_idx_in_active = int(np.argmax(active_resid))
-        worst_resid = float(active_resid[worst_idx_in_active])
-        if worst_resid < outlier_z * std:
-            break  # converged: no significant outliers
-        # Map back to global index in `arr`
-        active_global_idxs = np.where(active_mask)[0]
-        global_idx = int(active_global_idxs[worst_idx_in_active])
-        arr[global_idx, 3] = 0.0  # drop
-
-    # Final fit
-    active = arr[arr[:, 3] > 0]
-    if len(active) < 4:
-        return []
-    A = np.column_stack([np.ones(len(active)), active[:, 0], active[:, 1]])
-    coeffs, _, _, _ = np.linalg.lstsq(A, active[:, 2], rcond=None)
-    c_0, sp, slope = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
-
-    # Always emit `expected_stripes` (47) lines from the converged
-    # model — even if some stripes were cut off in the scan, the
-    # printed form has all 47, so we extrapolate the model. some scans
-    # 12102024 specifically had its last stripe missing from the scan;
-    # using len(stripe_centroids) would drop the last line entirely.
-    n_lines = expected_stripes
-    W = warped.shape[1]
-    x_left = 0.0
-    x_right = float(W - 1)
-    pairs: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for i in range(n_lines):
-        y_left = c_0 + i * sp + slope * x_left
-        y_right = c_0 + i * sp + slope * x_right
-        pairs.append(((x_left, y_left), (x_right, y_right)))
-    return pairs
 
 
 def _detect_stripes_in_warped(warped: np.ndarray) -> list[int]:
@@ -722,7 +614,18 @@ def render_sidebar(decoded: dict, h: int) -> np.ndarray:
     line(f"UF_ID: {decoded.get('uf_id')}", big=True)
     line(f"section: {decoded.get('section')}    "
          f"form: {decoded.get('test_form_code')}")
-    line(f"special_codes: {decoded.get('special_codes')}")
+    if decoded.get("error"):
+        line(f"ERROR: {decoded['error']}", color=(0, 0, 200))
+    review = decoded.get("review") or []
+    if review:
+        line("CHECK (unclear marks, orange):", color=(0, 110, 230))
+        text = ", ".join(review)
+        while text:
+            cut = text[:52]
+            if len(text) > 52 and "," in cut:
+                cut = cut[:cut.rindex(",") + 1]
+            line("  " + cut.strip(), color=(0, 110, 230))
+            text = text[len(cut):]
     y += 10
 
     line("answers:", big=True)
@@ -741,6 +644,8 @@ def render_sidebar(decoded: dict, h: int) -> np.ndarray:
         else:
             txt = f"{q:>2}: {a}"
             color = (20, 20, 20)
+        if f"Q{q}" in review:
+            color = (0, 110, 230)
         cv2.putText(panel, txt, (ax, ay), ANNOT_FONT, 0.4, color, 1,
                     cv2.LINE_AA)
     return panel
@@ -749,153 +654,84 @@ def render_sidebar(decoded: dict, h: int) -> np.ndarray:
 def annotate_one(pdf_path: Path, template: dict, dpi: int) -> np.ndarray | None:
     """Run OMR and return an annotated image:
        full original page (left)  +  sidebar with decoded fields (right).
-    Annotations (grid lines, fiducials, filled-bubble rings, region
-    bboxes) are inverse-warped from canonical coordinates onto the
-    original page so users see the entire scan in context.
+    Uses the same pipeline as omr.py and pdf_to_sdf.py, so the overlay
+    shows exactly what they read.
     """
-    candidates = find_omr_pages(str(pdf_path))
-    if not candidates:
+    from reader import process_pdf_grid
+    r = process_pdf_grid(str(pdf_path), dpi=dpi, keep_images=True)
+    if "_img" not in r:
         return None
-    page_idx, score = candidates[0]
-    img = render_page(str(pdf_path), page_idx, dpi=dpi)
-    warped, M, rotation = warp_omr(img, return_matrix=True)
-    if warped is None:
-        return None
-
-    # Grid reader: matches the visualization (rings appear exactly
-    # where the reader claims fills) and sidebar reflects the data
-    # being extracted by omr.py's default pipeline.
-    decoded = read_omr_grid(warped)
-    per_scan_tpl = template  # legacy template still passed for region bbox
-                             # outlines used by annotate_warp (canonical-only)
-    decoded["file"] = pdf_path.name
-    decoded["omr_page"] = page_idx
-    decoded["red_score"] = round(float(score), 4)
-
-    overlay = annotate_full_page(img, warped, per_scan_tpl, M, rotation)
-    sidebar = render_sidebar(decoded, overlay.shape[0])
+    r["file"] = pdf_path.name
+    overlay = annotate_full_page(r["_img"], r["_warped"], template, r["_M"],
+                                 r["_rotation"], r.get("_lattice"),
+                                 r.get("_filled"), r.get("_unclear"))
+    sidebar = render_sidebar(r, overlay.shape[0])
     return np.hstack([overlay, sidebar])
+
+
+UNCLEAR_RING_COLOR = (0, 140, 255)  # orange: a mark a person should check
 
 
 def annotate_full_page(orig_img: np.ndarray, warped: np.ndarray,
                         template: dict, M: np.ndarray,
-                        rotation: int | None) -> np.ndarray:
+                        rotation: int | None, lattice=None,
+                        filled=None, unclear=None) -> np.ndarray:
     """Draw the OMR overlay on the FULL original PDF page, with all
     annotations inverse-warped from canonical coords back to the
     page's coordinate system. Returns the annotated original image
     (resized to a reasonable display height).
+
+    Draws exactly what the reader used: the fitted bubble lattice (blue
+    row and column lines through every bubble), a green ring on every
+    bubble it read as filled, and an orange ring on marks listed under
+    "review". Pass the reader's `_lattice`, `_filled` and `_unclear`;
+    if they are missing the warp is read again to get them.
     """
+    from grid import STRIPE_K, N_STRIPES
     page = orig_img.copy()
     Hp, Wp = page.shape[:2]
-    green_canon = green_channel(warped)
+    if lattice is None:
+        dec = read_omr_grid(warped, details=True)
+        lattice = dec.get("_lattice")
+        filled = dec.get("_filled", [])
+        unclear = dec.get("_unclear", [])
+    filled = filled or []
+    unclear = unclear or []
 
     def to_orig(canon_pts: np.ndarray) -> np.ndarray:
         return canonical_to_original(canon_pts, M, rotation,
                                       warped_shape=warped.shape[:2])
 
-    # Iteratively fit a 3-parameter grid model to stripe centroids +
-    # fiducial centers, then draw each stripe line from the converged
-    # model. This averages out per-stripe detection noise and keeps
-    # consecutive lines uniformly spaced even on tilted scans.
-    grid_lines_pairs = _fit_stripe_grid_iterative(warped)
-    for (xy_left, xy_right) in grid_lines_pairs:
-        endpoints = np.array([xy_left, xy_right], dtype=np.float32)
-        eo = to_orig(endpoints)
+    def seg(k0, i0, k1, i1, color, thick):
+        ends = lattice.xy([k0, k1], [i0, i1]).reshape(-1, 2)
+        eo = to_orig(ends.astype(np.float32))
         cv2.line(page, (int(eo[0][0]), int(eo[0][1])),
-                 (int(eo[1][0]), int(eo[1][1])),
-                 STRIPE_LINE_COLOR, STRIPE_LINE_THICK + 1, cv2.LINE_AA)
+                 (int(eo[1][0]), int(eo[1][1])), color, thick, cv2.LINE_AA)
 
-    # Vertical grid: anchor strictly on the 4 black fiducial squares
-    # at the top of the form. UF Form LR1 column layout (form-unit
-    # indices, 1-indexed from leftmost LAST_NAME col):
-    #   k = 1..12   LAST_NAME
-    #   k = 13      FI
-    #   k = 14      MI
-    #   k = 15..16  gap (no bubbles, between LAST_NAME and answers)
-    #   k = 17..21  left answer block A..E (Q1-40)
-    #   k = 22..23  gap (between answer blocks)
-    #   k = 24..28  right answer block / TEST_FORM_CODE A..E (Q41-80)
-    #
-    # Fiducials sit at:
-    #   fid[0]=k=2, fid[1]=k=3   (left pair, above LAST_NAME)
-    #   fid[2]=k=21, fid[3]=k=23 (right pair)
-    # Least-squares fit through these 4 points gives col_slope (pitch
-    # in canonical px per form-unit) and col_intercept. ALL bubble
-    # columns are at integer k on a UNIFORM pitch — so extrapolate
-    # k=1..28 to get every vertical. No red-circle clustering — that
-    # was dropping columns wherever HoughCircles missed bubbles.
-    fiducial_xs = _detect_top_fiducials(warped)
-    if len(fiducial_xs) >= 4:
-        ks = np.array([2.0, 3.0, 21.0, 23.0])
-        xs = np.array([float(x) for x in fiducial_xs[:4]])
-        A = np.vstack([ks, np.ones(4)]).T
-        col_slope, col_intercept = np.linalg.lstsq(A, xs, rcond=None)[0]
-        vertical_xs = [float(col_intercept) + float(col_slope) * k
-                        for k in range(1, 29)]
-    else:
-        vertical_xs = list(fiducial_xs)
-    grid_params = _fit_stripe_grid_params(warped)
-    if grid_params is not None:
-        c_0, sp, h_slope = grid_params
-    else:
-        c_0, sp, h_slope = 0.0, 0.0, 0.0
-    Hwarp = warped.shape[0]
-    for x0 in vertical_xs:
-        x0 = float(x0)
-        y0 = c_0 + h_slope * x0
-        # Direction perpendicular to (1, h_slope) is (-h_slope, 1).
-        x_top = x0 + h_slope * y0
-        y_top = 0.0
-        x_bot = x0 - h_slope * (Hwarp - 1 - y0)
-        y_bot = float(Hwarp - 1)
-        endpoints = np.array([[x_top, y_top], [x_bot, y_bot]],
-                             dtype=np.float32)
-        eo = to_orig(endpoints)
-        cv2.line(page, (int(eo[0][0]), int(eo[0][1])),
-                 (int(eo[1][0]), int(eo[1][1])),
-                 COL_LINE_COLOR, COL_LINE_THICK + 1, cv2.LINE_AA)
+    if lattice is not None:
+        # A homography maps straight lattice lines to straight lines, so
+        # two end points per line are enough.
+        for i in range(N_STRIPES):
+            seg(STRIPE_K - 0.6, i, 28.6, i, STRIPE_LINE_COLOR,
+                STRIPE_LINE_THICK + 1)
+        for k in range(1, 29):
+            seg(k, -0.6, k, N_STRIPES - 0.4, COL_LINE_COLOR,
+                COL_LINE_THICK + 1)
 
-    # Green ring ONLY at intersections where the bubble is actually
-    # filled (score >= FILL_THRESH) AND the intersection corresponds to
-    # an actual printed bubble per GRID_LAYOUT. This rules out text
-    # strokes that score "filled" but live at non-bubble intersections
-    # (e.g., WRITE row letters at i=4, "TEST FORM CODE" header at i=2).
-    s2_p1 = 1.0 + h_slope * h_slope
-    fid_intercept = float(col_intercept) if len(fiducial_xs) >= 4 else 0.0
-    fid_slope = float(col_slope) if len(fiducial_xs) >= 4 else 1.0
-
-    def _bubble_xy(k: int, i: int) -> tuple[float, float]:
-        x0 = fid_intercept + fid_slope * k
-        i_sp_norm = i * sp / s2_p1
-        y_int = c_0 + i_sp_norm + h_slope * x0
-        x_int = x0 - h_slope * i_sp_norm
-        return x_int, y_int
-
-    filled_canon: list[tuple[float, float]] = []
-    for region_name, (col_ks, row_is, _row_labels, _kind) in GRID_LAYOUT.items():
-        for i in row_is:
-            for k in col_ks:
-                x_int, y_int = _bubble_xy(k, i)
-                if score_bubble(green_canon, x_int, y_int) >= FILL_THRESH:
-                    filled_canon.append((x_int, y_int))
-
-    # Compute canonical→original scale for the marker radius so green
-    # rings match printed bubble size visually.
-    Hc, Wc = warped.shape[:2]
-    probe = np.array([[Wc / 2, Hc / 2],
-                       [Wc / 2 + 100.0, Hc / 2]], dtype=np.float32)
-    probe_orig = to_orig(probe)
-    canon_to_orig_scale = (
-        float(np.linalg.norm(probe_orig[1] - probe_orig[0])) / 100.0)
-    canon_to_orig_scale = max(canon_to_orig_scale, 1.0)
-    BUBBLE_R_CANON = 12.0
-    ring_r_orig = max(6, int(round(BUBBLE_R_CANON * canon_to_orig_scale)))
-
-    if filled_canon:
-        pts_orig = to_orig(np.array(filled_canon, dtype=np.float32))
-        for (xo, yo) in pts_orig:
-            cv2.circle(page, (int(xo), int(yo)), ring_r_orig,
-                       FILLED_RING_COLOR, 3, cv2.LINE_AA)
+        # Ring radius: one bubble, scaled from canonical to page pixels.
+        c = lattice.xy([14.0, 15.0], [20.0, 20.0]).reshape(-1, 2)
+        co = to_orig(c.astype(np.float32))
+        pitch_orig = float(np.linalg.norm(co[1] - co[0]))
+        ring_r = max(6, int(round(0.36 * pitch_orig)))
+        for cells, color in ((filled, FILLED_RING_COLOR),
+                             (unclear, UNCLEAR_RING_COLOR)):
+            if not cells:
+                continue
+            cells = np.array(cells, np.float64)
+            pts = lattice.xy(cells[:, 0], cells[:, 1]).reshape(-1, 2)
+            for (xo, yo) in to_orig(pts.astype(np.float32)):
+                cv2.circle(page, (int(xo), int(yo)), ring_r, color, 3,
+                           cv2.LINE_AA)
 
     # Resize to a max display height so each PDF page isn't huge.
     max_h = 1800

@@ -1,4 +1,4 @@
-.PHONY: venv install clean docker run
+.PHONY: venv install test clean docker run
 
 PYTHON ?= python3
 VENV   ?= .venv
@@ -11,6 +11,12 @@ venv:
 
 install:
 	$(PYTHON) -m pip install --user -r requirements.txt
+
+# Synthetic-scan test suite (runs offline; real scans in testdata/ are
+# checked too when present).
+test:
+	$(VENV)/bin/pip install -q -r requirements-dev.txt
+	$(VENV)/bin/python -m pytest
 
 clean:
 	rm -rf $(VENV) __pycache__ *.pyc _warped.png template_overlay.png
