@@ -96,7 +96,8 @@ python3 to_sdf.py /path/to/scans/ /path/to/out.sdf
   `["Q12", "uf_id digit 3"]`: a faint or partly erased fill, a smudge
   next to a fill, or two bubbles filled. `"sheet: no clear pencil marks"`
   means the whole sheet looked blank (pencil too light, pen, or truly
-  blank). An empty list means every mark was clear. `pdf_to_sdf.py` prints
+  blank); `"sheet: scan too poor to read reliably"` means the scan is so
+  blurred or noisy that no mark on it can be trusted. An empty list means every mark was clear. `pdf_to_sdf.py` prints
   these as `CHECK:` lines and circles them in orange in the check PDFs.
 
 ---
@@ -105,7 +106,7 @@ python3 to_sdf.py /path/to/scans/ /path/to/out.sdf
 
 | | |
 |---|---|
-| Python | 3.9+ |
+| Python | 3.10+ |
 | OS | macOS, Linux, Windows (tested on all three for every change) |
 | Disk | ~70 MB for Python deps |
 | System packages | none — PyMuPDF and `opencv-python-headless` ship their own libs |
@@ -287,6 +288,7 @@ form variants.
 | `no OMR page detected` | scantron not the dominant red-ink page | lower threshold in `utils.find_omr_pages` |
 | `CHECK: Q12, uf_id digit 3` | faint, erased, smudged or doubled marks | look at the orange rings in the check PDF and fix the SDF row by hand if needed |
 | `CHECK: sheet: no clear pencil marks` | sheet is blank, filled in pen, or pencil far too light | read it by hand |
+| `CHECK: sheet: scan too poor to read reliably` | very blurry, noisy, low-resolution or low-contrast scan | re-scan (colour, 300 dpi), or read it by hand |
 | `fiducial squares not found` / `timing stripes and fiducials do not agree` | top or left edge of the form cut off, or a very poor scan | re-scan with the whole sheet visible |
 | `pencil marks do not sit on the bubble grid` | the grid could not be fitted reliably (very poor scan) | re-scan; the reader refuses to guess |
 | LAST_NAME has trailing underscores | student wrote a shorter name | not a bug — `_` denotes blank columns |

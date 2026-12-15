@@ -540,6 +540,9 @@ def bubble_scores(warped: np.ndarray, lat: Lattice) -> dict:
                mark is there, even if too faint to call a fill.
       n_clear  how many bubbles are clearly filled. Very few means the
                pencil is too faint to read (or the sheet is blank).
+      separation  how far a typical fill stands out from empty bubbles,
+               in units of their noise. Clean scans: 25-60. Below ~15 a
+               single bubble can no longer be read with confidence.
     """
     dark = darkness_map(warped)
     cells = sorted(PRINTED_CELLS)
@@ -556,7 +559,8 @@ def bubble_scores(warped: np.ndarray, lat: Lattice) -> dict:
     s = np.clip((b - empty) / (full - empty), 0, 1.5)
     scores = {c: float(v) for c, v in zip(cells, s)}
     scores["_levels"] = {"empty": empty, "full": full, "sigma": sigma,
-                         "visible": visible, "n_clear": int(len(marked))}
+                         "visible": visible, "n_clear": int(len(marked)),
+                         "separation": (full - empty) / max(sigma, 1e-6)}
     return scores
 
 

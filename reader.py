@@ -51,6 +51,10 @@ REVIEW_BLANK = 0.2
 # too light (or it is blank, or filled in pen), so the sheet as a whole
 # is listed for review.
 MIN_CLEAR_MARKS = 5
+# Fills must stand out from the empty bubbles by at least this many times
+# the sheet's noise; below it (blurred, noisy, tiny, low-contrast scans)
+# the sheet as a whole is listed for review. Realistic scans: >= 26.
+MIN_SEPARATION = 15.0
 
 
 def load_template(path: str | Path = TEMPLATE_PATH) -> dict:
@@ -407,6 +411,8 @@ def read_omr_grid(warped: np.ndarray, details: bool = False) -> dict:
     unclear: list[tuple[int, int]] = []
     if levels["n_clear"] < MIN_CLEAR_MARKS:
         review.append("sheet: no clear pencil marks")
+    elif levels["separation"] < MIN_SEPARATION:
+        review.append("sheet: scan too poor to read reliably")
     stray = min(REVIEW_BLANK, levels["visible"])
 
     def check(label, group_scores, chosen, cells):
